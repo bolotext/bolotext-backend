@@ -4,9 +4,8 @@
 identification LLM call from a fixed template, trimmed to just the languages
 the agent is actually configured for (AgentConfig.languages) — an agent set
 to Hindi + English only never sees Kannada/Tamil/Telugu STT lines, phrases,
-or examples in its rendered prompt. `custom` bypasses the template entirely;
-the caller uses AgentPrompt.language_switch_prompt verbatim instead (see
-prompt.service.validate_language_switch for the save-time rule this implies).
+or examples in its rendered prompt. Prompts are generated on demand and
+never stored in the database.
 
 Only five languages have hardcoded template content today (Hindi, English,
 Kannada, Tamil, Telugu); anything else in AgentConfig.languages is ignored
@@ -17,7 +16,7 @@ selected languages — there is nothing to switch between.
 from dataclasses import dataclass
 from typing import Literal
 
-Mode = Literal["implicit", "explicit", "custom"]
+Mode = Literal["implicit", "explicit"]
 
 # Canonical order the original hand-written templates used; every generated
 # block (language list, phrases, examples) follows it.
@@ -411,16 +410,12 @@ def render_implicit_prompt(selected: list[str]) -> str:
 """
 
 
-def render_language_switch_prompt(languages: list[str], mode: Mode, custom_prompt: str | None) -> str | None:
+def render_language_switch_prompt(languages: list[str], mode: Mode) -> str | None:
     """The single entry point used by prompt.service — resolves `mode` +
-    AgentConfig.languages (+ the custom text, for "custom") into the prompt
-    text that should actually be sent to the language-switch LLM call, or
-    None if the feature doesn't apply (fewer than two configured languages,
-    or "custom" with nothing configured yet).
+    AgentConfig.languages into the prompt text that should be sent to the
+    language-switch LLM call, or None if the feature doesn't apply (fewer
+    than two configured languages).
     """
-    if mode == "custom":
-        return custom_prompt or None
-
     selected = resolve_selected_languages(languages)
     if len(selected) < 2:
         return None

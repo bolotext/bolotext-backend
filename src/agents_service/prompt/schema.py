@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agents_service.core.partial import partial_model
 from agents_service.dynamic_message.schema import DynamicMessageSettings
@@ -15,7 +15,6 @@ class AgentPrompt(BaseModel):
                 "system_prompt": "You are a polite, firm collections agent. Confirm identity, state the outstanding amount ({{due_amount}}), and offer a payment link.",
                 "ending_message": "Thank you for your time, {{customer_name}}. Have a great day.",
                 "language_switch_mode": "explicit",
-                "language_switch_prompt": None,
                 "min_words_for_lang_switch": 2,
                 "pre_call_variables": {"customer_name": "", "due_amount": ""},
                 "pre_call_variables_enabled": True,
@@ -46,28 +45,28 @@ class AgentPrompt(BaseModel):
     ending_message: str = Field(
         "", description="Message the agent closes the call with. May reference `{{variable}}` placeholders."
     )
-    # "implicit"/"explicit" render a built-in template (see
-    # prompt/language_switch.py), scoped to just this agent's configured
-    # languages (AgentConfig.languages) — "custom" uses language_switch_prompt
-    # verbatim instead. See prompt.service.validate_language_switch for the
-    # save-time rule this implies (custom requires the field to be set).
-    language_switch_mode: Literal["implicit", "explicit", "custom"] = Field(
+    # Rendered from a built-in template (prompt/language_switch.py) scoped to
+    # AgentConfig.languages at runtime; no prompt text is persisted.
+    language_switch_mode: Literal["implicit", "explicit"] = Field(
         "explicit",
-        description='How the agent switches languages mid-call: "implicit" (auto-detect, built-in template), '
-        '"explicit" (only when the caller asks, built-in template), or "custom" (uses `language_switch_prompt` verbatim).',
-    )
-    language_switch_prompt: str | None = Field(
-        None, description='Prompt text used verbatim when `language_switch_mode` is "custom". Required in that mode.'
+        description='How the agent switches languages mid-call: "implicit" (auto-detect) or "explicit" (only when the '
+        "caller asks). The prompt is generated from a built-in template at runtime — it is never stored.",
     )
     min_words_for_lang_switch: int = Field(
         2, description="Minimum number of words the caller must say in another language before the agent switches."
     )
+
+    @field_validator("language_switch_mode", mode="before")
+    @classmethod
+    def _legacy_custom_mode(cls, v):
+        # "custom" mode (stored prompt text) was removed; map old documents to the default.
+        return "explicit" if v == "custom" else v
+
     # Default values for {{var}} placeholders in welcome_message/the text
-    # resolved for system_prompt/ending_message/a custom-mode
-    # language_switch_prompt — also the declared set of variables a {{var}}
+    # resolved for system_prompt/ending_message — also the declared set of variables a {{var}}
     # reference must belong to (see prompt.service.validate_prompt). A
     # call's own values (e.g. from a dialer/CRM) still take priority over
-    # these — see prompt.service.render_test/resolve_language_switch_prompt
+    # these — see prompt.service.render_test
     # and PUT /agents/{id}/pre-call-variables.
     pre_call_variables: dict[str, str] = Field(
         {},
@@ -127,17 +126,14 @@ class LanguageSwitchSettings(BaseModel):
 
     model_config = ConfigDict(
         json_schema_extra={
-            "example": {"language_switch_mode": "implicit", "language_switch_prompt": None, "min_words_for_lang_switch": 2}
+            "example": {"language_switch_mode": "implicit", "min_words_for_lang_switch": 2}
         }
     )
 
-    language_switch_mode: Literal["implicit", "explicit", "custom"] = Field(
+    language_switch_mode: Literal["implicit", "explicit"] = Field(
         "explicit",
-        description='How the agent switches languages mid-call: "implicit" (auto-detect, built-in template), '
-        '"explicit" (only when the caller asks, built-in template), or "custom" (uses `language_switch_prompt` verbatim).',
-    )
-    language_switch_prompt: str | None = Field(
-        None, description='Prompt text used verbatim when `language_switch_mode` is "custom". Required in that mode.'
+        description='How the agent switches languages mid-call: "implicit" (auto-detect) or "explicit" (only when the '
+        "caller asks). The prompt is generated from a built-in template at runtime — it is never stored.",
     )
     min_words_for_lang_switch: int = Field(
         2, description="Minimum number of words the caller must say in another language before the agent switches."

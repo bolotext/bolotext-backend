@@ -37,34 +37,13 @@ def validate_prompt(prompt: AgentPrompt) -> None:
         )
 
 
-def validate_language_switch(prompt: AgentPrompt) -> None:
-    """Called at the same save-time points as validate_prompt: a "custom"
-    language_switch_mode is meaningless without text to use, so it's rejected
-    up front rather than silently rendering nothing at call time.
-    """
-    if prompt.language_switch_mode == "custom" and not prompt.language_switch_prompt:
-        raise UnprocessableEntityError(
-            "language_switch_prompt is required when language_switch_mode is 'custom'"
-        )
-
-
 def resolve_language_switch_prompt(prompt: AgentPrompt, languages: list[str]) -> str | None:
-    """The prompt that would actually be sent to the language-switch LLM call
-    right now, given this agent's mode and configured languages — None if the
-    feature doesn't apply (fewer than two recognized languages configured, or
-    "custom" with no text set yet). See prompt/language_switch.py.
-
-    `prompt.pre_call_variables` resolves any {{var}} placeholders, but only
-    for "custom" mode's caller-authored text — "implicit"/"explicit" render
-    a fixed language-detection template with no customer data in it, so
-    there's nothing there to substitute. Skipped entirely when
-    `pre_call_variables_enabled` is False.
+    """The prompt that would be sent to the language-switch LLM call right
+    now, generated on the fly from the built-in template for this agent's
+    mode and configured languages — None if fewer than two recognized
+    languages are configured. Never persisted. See prompt/language_switch.py.
     """
-    rendered = render_language_switch_prompt(languages, prompt.language_switch_mode, prompt.language_switch_prompt)
-    if rendered and prompt.language_switch_mode == "custom" and prompt.pre_call_variables_enabled and prompt.pre_call_variables:
-        defaults = prompt.pre_call_variables
-        rendered = _DYNAMIC_VAR_PATTERN.sub(lambda m: defaults.get(m.group(1), m.group(0)), rendered)
-    return rendered
+    return render_language_switch_prompt(languages, prompt.language_switch_mode)
 
 
 def render_test(prompt: AgentPrompt, sample_values: dict[str, str]) -> dict:

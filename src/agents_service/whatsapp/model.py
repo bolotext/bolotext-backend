@@ -36,6 +36,28 @@ class WhatsAppSettings(Document):
     twilio_auth_token_last4: str = ""
     twilio_whatsapp_from: str = ""
     twilio_sms_from: str = ""  # SMS-capable number, or a Messaging Service SID (MG…)
+    # Which provider sends this org's SMS (WhatsApp is always Twilio).
+    sms_provider: Literal["twilio", "airtel"] = "twilio"
+    # Which provider sends this org's WhatsApp messages.
+    whatsapp_provider: Literal["twilio", "aisensy", "meta"] = "twilio"
+    aisensy_api_key: str = ""
+    aisensy_api_key_last4: str = ""
+    # Meta WhatsApp Cloud API (direct). Secrets are stored as-is, like the other providers'.
+    meta_access_token: str = ""
+    meta_access_token_last4: str = ""
+    meta_phone_number_id: str = ""
+    meta_waba_id: str = ""  # WhatsApp Business Account ID (owns the templates)
+    meta_app_secret: str = ""  # optional: validates the webhook's X-Hub-Signature-256
+    meta_app_secret_last4: str = ""
+    meta_webhook_verify_token: str = ""  # echoed back when Meta verifies the webhook URL
+    meta_api_version: str = "v21.0"
+    airtel_username: str = ""
+    airtel_password: str = ""
+    airtel_password_last4: str = ""
+    airtel_customer_id: str = ""
+    airtel_entity_id: str = ""  # DLT Principal Entity ID
+    airtel_sender_id: str = ""  # DLT-registered header
+    airtel_dlt_template_id: str = ""  # default DLT content template id
     # Safe default: simulate everything until an admin turns real sending on.
     dry_run: bool = True
     default_country_code: str = "91"
@@ -92,10 +114,19 @@ class WhatsAppTemplate(Document):
     rejection_reason: str | None = None
     # "bolotext": created here and submitted to Twilio by us. "twilio": created on the
     # Twilio platform and linked here; it stays managed (and editable) in Twilio.
-    source: Literal["bolotext", "twilio"] = "bolotext"
+    source: Literal["bolotext", "twilio", "meta"] = "bolotext"
     # Twilio's own variable names for the content ("1", "2", …); `variables[i]` is the
     # contact field that fills `var_names[i]`. Empty = numeric 1..n.
     var_names: list[str] = Field(default_factory=list)
+    # Airtel SMS only: DLT content template ID registered for this text. Empty = org default.
+    dlt_template_id: str = ""
+    # AiSensy WhatsApp: the Live API campaign (linked to an approved template in AiSensy) that sends this text.
+    aisensy_campaign_name: str = ""
+    aisensy_media_url: str = ""
+    aisensy_media_filename: str = ""
+    # Meta Cloud API WhatsApp: id returned by Meta when the template was created in the WABA.
+    # The template's `name` (normalised, see service._wa_template_name) is what messages reference.
+    meta_template_id: str | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 

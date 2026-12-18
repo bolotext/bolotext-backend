@@ -73,15 +73,14 @@ async def update_language_switch_settings(
     auth: AuthContext = Depends(get_current_auth),
 ) -> dict:
     """Partially updates how the agent detects and switches between its
-    configured languages mid-call (`implicit`/`explicit` built-in behavior,
-    or a fully `custom` prompt). Only the fields supplied are changed. Use
+    configured languages mid-call (`implicit`/`explicit` built-in behavior;
+    no prompt text is stored). Only the fields supplied are changed. Use
     `GET .../prompt/language-switch-preview` to see the resulting prompt.
 
     **Auth:** bearer JWT required; caller must own the agent.
 
     **Errors:** `NOT_FOUND` if no such agent exists, or it belongs to
-    another caller; `UNPROCESSABLE_ENTITY` if `language_switch_mode` is set
-    to `"custom"` without a `language_switch_prompt`.
+    another caller; `UNPROCESSABLE_ENTITY` on an invalid payload.
     """
     agent, config = await agent_service.update_language_switch_settings(
         agent_id, auth, payload.model_dump(exclude_unset=True)
@@ -125,8 +124,7 @@ async def preview_language_switch_prompt(
     """Returns exactly what would be sent to the language-switch LLM call
     right now, given the agent's current settings and configured languages.
     `prompt` is `null` when the feature is a no-op for this agent (fewer
-    than two recognized languages, or `custom` mode with nothing configured
-    yet).
+    than two recognized languages).
 
     **Auth:** bearer JWT required; caller must own the agent.
 

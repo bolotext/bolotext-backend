@@ -38,6 +38,7 @@ from agents_service.usage.router import org_router as usage_org_router
 from agents_service.usage.router import router as usage_router
 from agents_service.web_call.router import public_router as web_call_public_router
 from agents_service.web_call.router import router as web_call_router
+from agents_service.whatsapp.router import public_router as whatsapp_public_router
 from agents_service.whatsapp.router import router as whatsapp_router
 
 settings = get_settings()
@@ -156,6 +157,7 @@ def register_routes(app: FastAPI) -> None:
     app.include_router(web_call_router, prefix=api_v1, dependencies=voice)
     app.include_router(web_call_public_router, prefix=api_v1)
     app.include_router(whatsapp_router, prefix=api_v1)
+    app.include_router(whatsapp_public_router, prefix=api_v1)
 
 
 def create_app() -> FastAPI:

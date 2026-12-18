@@ -3,6 +3,7 @@ from common.log_utils import setup_logger
 from common.responses import success_response
 from common.schemas import SuccessResponse
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import PlainTextResponse
 
 from agents_service.core.deps import AuthContext, get_current_auth
 from agents_service.whatsapp import service
@@ -40,6 +41,34 @@ from agents_service.whatsapp.schema import (
 logger = setup_logger(__name__)
 
 router = APIRouter(prefix="/whatsapp", tags=["whatsapp"])
+# Called by Meta, not by a logged-in user: no JWT, protected by the verify token / HMAC signature instead.
+public_router = APIRouter(prefix="/whatsapp/meta/webhook", tags=["whatsapp"])
+
+
+@public_router.get("/{org_id}", response_class=PlainTextResponse, summary="Meta webhook verification handshake")
+async def meta_webhook_verify(
+    org_id: str,
+    mode: str | None = Query(None, alias="hub.mode"),
+    token: str | None = Query(None, alias="hub.verify_token"),
+    challenge: str | None = Query(None, alias="hub.challenge"),
+) -> str:
+    """Meta calls this once when the webhook URL is saved in the app dashboard. Returns `hub.challenge`
+    when `hub.verify_token` equals the verify token saved in the organization's messaging settings.
+
+    **Auth:** none (verify token).
+    """
+    return await service.meta_webhook_verify(org_id, mode, token, challenge)
+
+
+@public_router.post("/{org_id}", summary="Meta webhook: message delivery statuses")
+async def meta_webhook(org_id: str, request: Request) -> dict:
+    """Receives Meta's `statuses` notifications (sent/delivered/read/failed) and stores them like
+    any other delivery status. Validates `X-Hub-Signature-256` when an app secret is saved.
+
+    **Auth:** none (HMAC signature when an app secret is saved).
+    """
+    applied = await service.apply_meta_webhook(org_id, await request.body(), request.headers.get("X-Hub-Signature-256"))
+    return {"success": True, "applied": applied}
 
 
 @router.get("/config", response_model=SuccessResponse[WhatsAppConfigOut], summary="WhatsApp messaging configuration")
@@ -79,7 +108,7 @@ async def update_settings(payload: SettingsUpdate, auth: AuthContext = Depends(g
 
 
 @router.post("/settings/test", response_model=SuccessResponse[ConnectionTestOut], summary="Test the saved Twilio credentials")
-async def test_settings(auth: AuthContext = Depends(get_current_auth)) -> dict:
+async def test_settings(channel: str = Query("whatsapp", pattern="^(whatsapp|sms)$"), auth: AuthContext = Depends(get_current_auth)) -> dict:
     """Checks the saved Account SID/auth token against Twilio. Always reports
     success in dry-run. A failed check is returned as `ok: false`, not an error.
 
@@ -89,7 +118,7 @@ async def test_settings(auth: AuthContext = Depends(get_current_auth)) -> dict:
     - `FORBIDDEN` — caller isn't an Admin.
     - `BAD_REQUEST` — no organization selected.
     """
-    return success_response(data=await service.test_connection(auth))
+    return success_response(data=await service.test_connection(auth, channel))
 
 
 # ---------------------------------------------------------------- agents

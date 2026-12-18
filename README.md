@@ -142,8 +142,7 @@ before `implicit`/`explicit` mode does anything.
 `{"customer_name": "", "company_name": "Acme Bank"}`) — nested inside the
 `prompt` section, not a bare `AgentConfig` field — holds this agent's
 default values for `{{var}}` placeholders in `welcome_message`/the text
-resolved for `system_prompt`/`ending_message`/a `custom`-mode
-`language_switch_prompt`. It's also now the **declared set** a `{{var}}`
+resolved for `system_prompt`/`ending_message`. It's also now the **declared set** a `{{var}}`
 reference in `welcome_message`/`ending_message` must belong to
 (`prompt.service.validate_prompt`) — there's no separate "declare a
 variable name" field any more; adding a key to `pre_call_variables` *is*
@@ -156,9 +155,8 @@ still referenced in text this way either. Resolved wherever a "what would
 actually be sent" render already happens: `POST /agents/{id}/test`
 (`sample_values` in the request wins over a pre-call default, which wins
 over a bare `<var_name>` placeholder) and
-`GET /agents/{id}/prompt/language-switch-preview` (only for `custom` mode's
-text — `implicit`/`explicit` are fixed language-detection templates with no
-customer data to substitute). See `prompt.service.render_test`/
+`GET /agents/{id}/prompt/language-switch-preview` (a fixed language-detection
+template with no customer data to substitute). See `prompt.service.render_test`/
 `resolve_language_switch_prompt`.
 
 Note this is a distinct field from `others.precall_variables` (a
@@ -169,18 +167,19 @@ see that section's schema if you're touching either.
 
 #### Language-switch prompts
 
-`AgentPrompt.language_switch_mode` (`implicit`/`explicit`/`custom`) controls
+`AgentPrompt.language_switch_mode` (`implicit`/`explicit`) controls
 what's sent to a separate mid-call LLM step that watches multi-engine STT
 output and decides whether the caller is switching languages. Set it (plus
-`language_switch_prompt`/`min_words_for_lang_switch`) via
+`min_words_for_lang_switch`) via
 `PATCH /agents/{id}/prompt/language-switch` — the only way to change it
 (there's no generic whole-section `PATCH /agents/{id}/prompt` any more; see
 below). `implicit`/`explicit` each render a fixed template (`prompt/language_switch.py`)
 scoped to exactly the languages configured above — an agent set to Hindi +
 English only ever sees those two in its rendered prompt, never Kannada/
 Tamil/Telugu. Below two configured languages, both modes render to `None`
-(nothing to switch between). `custom` skips the template and uses
-`language_switch_prompt` verbatim (required in that mode — 422 otherwise).
+(nothing to switch between). No language-switch prompt text is stored in the
+DB — it's generated from the template on demand. Legacy documents with
+`custom` mode load as `explicit`; any stored `language_switch_prompt` is ignored.
 `GET /agents/{id}/prompt/language-switch-preview` returns exactly what would
 be sent right now: `{mode, languages, prompt}`.
 

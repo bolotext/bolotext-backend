@@ -279,7 +279,6 @@ async def _save_prompt(config: AgentConfig, merged: AgentPrompt) -> None:
     docstring) — nothing to validate it against here.
     """
     prompt_service.validate_prompt(merged)
-    prompt_service.validate_language_switch(merged)
 
     config.prompt = merged
     await config_repo.save(config)
@@ -308,8 +307,7 @@ async def update_language_switch_settings(
 ) -> tuple[Agent, AgentConfig]:
     """PATCH /agents/{id}/prompt/language-switch — the only way to change
     (see agents_service.prompt.schema.LanguageSwitchSettings):
-    language_switch_mode/language_switch_prompt/
-    min_words_for_lang_switch only.
+    language_switch_mode/min_words_for_lang_switch only.
     """
     try:
         update = LanguageSwitchSettingsUpdate.model_validate(payload)

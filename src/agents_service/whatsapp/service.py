@@ -1,5 +1,7 @@
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import json
 import re
@@ -53,6 +55,9 @@ from agents_service.whatsapp.schema import (
     WhatsAppAgentUpdate,
     WhatsAppConfigOut,
 )
+from agents_service.whatsapp.airtel_client import AirtelClient, AirtelConfig
+from agents_service.whatsapp.aisensy_client import AiSensyClient, AiSensyConfig, AiSensyError
+from agents_service.whatsapp.meta_client import MetaClient, MetaConfig, MetaError, to_meta_body
 from agents_service.whatsapp.twilio_client import TwilioClient, TwilioConfig, TwilioError
 
 logger = setup_logger(__name__)
@@ -171,7 +176,9 @@ def template_out(t: WhatsAppTemplate) -> TemplateOut:
     return TemplateOut(
         id=str(t.id), whatsapp_agent_id=t.whatsapp_agent_id, name=t.name, language=t.language,
         category=t.category, body=t.body, variables=t.variables, var_names=t.var_names, source=t.source,
-        twilio_content_sid=t.twilio_content_sid,
+        twilio_content_sid=t.twilio_content_sid, dlt_template_id=t.dlt_template_id,
+        aisensy_campaign_name=t.aisensy_campaign_name, aisensy_media_url=t.aisensy_media_url,
+        aisensy_media_filename=t.aisensy_media_filename, meta_template_id=t.meta_template_id,
         approval_status=t.approval_status, rejection_reason=t.rejection_reason,
         created_at=t.created_at, updated_at=t.updated_at,
     )  # fmt: skip
@@ -222,6 +229,67 @@ async def load_config(org_id: str | None) -> TwilioConfig:
     )  # fmt: skip
 
 
+def _airtel_config(doc: WhatsAppSettings | None) -> AirtelConfig:
+    if doc is None:
+        return AirtelConfig()
+    return AirtelConfig(
+        username=doc.airtel_username, password=doc.airtel_password, customer_id=doc.airtel_customer_id,
+        entity_id=doc.airtel_entity_id, sender_id=doc.airtel_sender_id, dlt_template_id=doc.airtel_dlt_template_id,
+        dry_run=doc.dry_run, default_country_code=doc.default_country_code,
+    )  # fmt: skip
+
+
+def _aisensy_config(doc: WhatsAppSettings | None) -> AiSensyConfig:
+    if doc is None:
+        return AiSensyConfig()
+    return AiSensyConfig(api_key=doc.aisensy_api_key, dry_run=doc.dry_run, default_country_code=doc.default_country_code)
+
+
+def _wa_aisensy(doc: WhatsAppSettings | None) -> bool:
+    return doc is not None and doc.whatsapp_provider == "aisensy"
+
+
+def _meta_config(doc: WhatsAppSettings | None) -> MetaConfig:
+    if doc is None:
+        return MetaConfig()
+    return MetaConfig(
+        access_token=doc.meta_access_token, phone_number_id=doc.meta_phone_number_id, waba_id=doc.meta_waba_id,
+        api_version=doc.meta_api_version or MetaConfig.api_version, dry_run=doc.dry_run,
+        default_country_code=doc.default_country_code,
+    )  # fmt: skip
+
+
+def _wa_meta(doc: WhatsAppSettings | None) -> bool:
+    return doc is not None and doc.whatsapp_provider == "meta"
+
+
+def _wa_simulated(doc: WhatsAppSettings | None) -> bool:
+    if _wa_meta(doc):
+        return _meta_config(doc).simulated
+    if _wa_aisensy(doc):
+        return _aisensy_config(doc).simulated
+    return _doc_simulated(doc)
+
+
+def _sms_simulated(doc: WhatsAppSettings | None) -> bool:
+    if doc is not None and doc.sms_provider == "airtel":
+        return _airtel_config(doc).simulated
+    return _doc_simulated(doc)
+
+
+async def make_client(org_id: str | None, channel: str = "whatsapp") -> TwilioClient | AirtelClient | AiSensyClient | MetaClient:
+    """The client that sends for this org and channel: Airtel when the org picked it
+    for SMS, AiSensy when it picked it for WhatsApp, otherwise Twilio."""
+    doc = await _settings_doc(org_id)
+    if channel == "whatsapp" and _wa_meta(doc):
+        return MetaClient(_meta_config(doc))
+    if channel == "whatsapp" and _wa_aisensy(doc):
+        return AiSensyClient(_aisensy_config(doc))
+    if channel == "sms" and doc is not None and doc.sms_provider == "airtel":
+        return AirtelClient(_airtel_config(doc))
+    return TwilioClient(await load_config(org_id))
+
+
 async def _country_code(org_id: str | None) -> str:
     doc = await _settings_doc(org_id)
     return doc.default_country_code if doc else DEFAULT_COUNTRY_CODE
@@ -234,9 +302,31 @@ def settings_out(doc: WhatsAppSettings | None) -> SettingsOut:
         auth_token_hint=f"••••{doc.twilio_auth_token_last4}" if doc and doc.twilio_auth_token else None,
         twilio_whatsapp_from=doc.twilio_whatsapp_from if doc else "",
         twilio_sms_from=doc.twilio_sms_from if doc else "",
+        sms_provider=doc.sms_provider if doc else "twilio",
+        whatsapp_provider=doc.whatsapp_provider if doc else "twilio",
+        has_aisensy_api_key=bool(doc and doc.aisensy_api_key),
+        aisensy_api_key_hint=f"••••{doc.aisensy_api_key_last4}" if doc and doc.aisensy_api_key else None,
+        has_meta_access_token=bool(doc and doc.meta_access_token),
+        meta_access_token_hint=f"••••{doc.meta_access_token_last4}" if doc and doc.meta_access_token else None,
+        meta_phone_number_id=doc.meta_phone_number_id if doc else "",
+        meta_waba_id=doc.meta_waba_id if doc else "",
+        has_meta_app_secret=bool(doc and doc.meta_app_secret),
+        meta_app_secret_hint=f"••••{doc.meta_app_secret_last4}" if doc and doc.meta_app_secret else None,
+        meta_webhook_verify_token=doc.meta_webhook_verify_token if doc else "",
+        meta_api_version=doc.meta_api_version if doc else "v21.0",
+        meta_webhook_path=f"/whatsapp/meta/webhook/{doc.org_id}" if doc else "",
+        airtel_username=doc.airtel_username if doc else "",
+        has_airtel_password=bool(doc and doc.airtel_password),
+        airtel_password_hint=f"••••{doc.airtel_password_last4}" if doc and doc.airtel_password else None,
+        airtel_customer_id=doc.airtel_customer_id if doc else "",
+        airtel_entity_id=doc.airtel_entity_id if doc else "",
+        airtel_sender_id=doc.airtel_sender_id if doc else "",
+        airtel_dlt_template_id=doc.airtel_dlt_template_id if doc else "",
         dry_run=doc.dry_run if doc else True,
         default_country_code=doc.default_country_code if doc else DEFAULT_COUNTRY_CODE,
         simulated=_doc_simulated(doc),
+        sms_simulated=_sms_simulated(doc),
+        whatsapp_simulated=_wa_simulated(doc),
         updated_at=doc.updated_at if doc else None,
     )  # fmt: skip
 
@@ -255,15 +345,18 @@ async def get_settings_out(auth: AuthContext) -> SettingsOut:
 async def config_out(auth: AuthContext) -> WhatsAppConfigOut:
     doc = await _settings_doc(auth.organization_id)
     return WhatsAppConfigOut(
-        dry_run=_doc_simulated(doc),
+        dry_run=_wa_simulated(doc),
         default_sender_configured=bool(doc and doc.twilio_whatsapp_from),
-        default_sms_sender_configured=bool(doc and doc.twilio_sms_from),
+        default_sms_sender_configured=bool(doc and (doc.airtel_sender_id if doc.sms_provider == "airtel" else doc.twilio_sms_from)),
+        sms_provider=doc.sms_provider if doc else "twilio",
+        sms_dry_run=_sms_simulated(doc),
+        whatsapp_provider=doc.whatsapp_provider if doc else "twilio",
     )
 
 
 def _require_settings_admin(auth: AuthContext) -> str:
     if not (auth.is_super_admin or auth.role == Role.ADMIN):
-        raise ForbiddenError("Only an Admin can change the Twilio settings")
+        raise ForbiddenError("Only an Admin can change the messaging settings")
     if auth.organization_id is None:
         raise BadRequestError("Select an organization first")
     return auth.organization_id
@@ -295,11 +388,58 @@ async def update_settings(auth: AuthContext, payload: SettingsUpdate) -> Setting
             raise UnprocessableEntityError("auth_token: doesn't look like a Twilio auth token")
         doc.twilio_auth_token = token
         doc.twilio_auth_token_last4 = token[-4:]
+    if (prov := ch.get("sms_provider")) is not None:
+        doc.sms_provider = prov
+    if (wprov := ch.get("whatsapp_provider")) is not None:
+        doc.whatsapp_provider = wprov
+    if (key := ch.get("aisensy_api_key")) and key.strip():
+        key = key.strip()
+        if len(key) < 16 or re.search(r"\s", key):
+            raise UnprocessableEntityError("aisensy_api_key: doesn't look like an AiSensy API key")
+        doc.aisensy_api_key, doc.aisensy_api_key_last4 = key, key[-4:]
+    for field in ("meta_phone_number_id", "meta_waba_id", "meta_webhook_verify_token"):
+        if (v := ch.get(field)) is not None:
+            v = v.strip()
+            if field != "meta_webhook_verify_token" and v and not v.isdigit():
+                raise UnprocessableEntityError(f"{field}: digits only (copy it from Meta's WhatsApp → API Setup page)")
+            setattr(doc, field, v)
+    if (ver := ch.get("meta_api_version")) is not None:
+        ver = ver.strip() or "v21.0"
+        if not re.match(r"^v\d{1,2}\.\d$", ver):
+            raise UnprocessableEntityError("meta_api_version: expected something like v21.0")
+        doc.meta_api_version = ver
+    if (tok := ch.get("meta_access_token")) and tok.strip():
+        tok = tok.strip()
+        if len(tok) < 16 or re.search(r"\s", tok):
+            raise UnprocessableEntityError("meta_access_token: doesn't look like a Meta access token")
+        doc.meta_access_token, doc.meta_access_token_last4 = tok, tok[-4:]
+    if (sec := ch.get("meta_app_secret")) and sec.strip():
+        sec = sec.strip()
+        if re.search(r"\s", sec):
+            raise UnprocessableEntityError("meta_app_secret: must not contain spaces")
+        doc.meta_app_secret, doc.meta_app_secret_last4 = sec, sec[-4:]
+    for field in ("airtel_username", "airtel_customer_id", "airtel_entity_id", "airtel_sender_id", "airtel_dlt_template_id"):
+        if (v := ch.get(field)) is not None:
+            setattr(doc, field, v.strip())
+    if (pw := ch.get("airtel_password")) and pw.strip():
+        doc.airtel_password, doc.airtel_password_last4 = pw.strip(), pw.strip()[-4:]
     if ch.get("dry_run") is not None:
         doc.dry_run = ch["dry_run"]
 
-    if not doc.dry_run and not (doc.twilio_account_sid and doc.twilio_auth_token):
-        raise UnprocessableEntityError("Real sending needs both the Account SID and the Auth Token. Save them, or keep dry-run on.")
+    if not doc.dry_run:
+        if doc.whatsapp_provider == "meta" and not _meta_config(doc).complete:
+            raise UnprocessableEntityError(
+                "Real WhatsApp sending through Meta needs the access token, phone number ID and WhatsApp Business Account ID. Save them, or keep dry-run on."
+            )
+        if doc.whatsapp_provider == "aisensy" and not doc.aisensy_api_key:
+            raise UnprocessableEntityError("Real WhatsApp sending through AiSensy needs the campaign API key. Save it, or keep dry-run on.")
+        if doc.sms_provider == "airtel":
+            if not _airtel_config(doc).complete:
+                raise UnprocessableEntityError(
+                    "Real SMS through Airtel needs username, password, customer ID, DLT entity ID and sender ID. Save them, or keep dry-run on."
+                )
+        elif doc.whatsapp_provider == "twilio" and not (doc.twilio_account_sid and doc.twilio_auth_token):
+            raise UnprocessableEntityError("Real sending needs both the Account SID and the Auth Token. Save them, or keep dry-run on.")
 
     doc.updated_by, doc.updated_at = auth.user_id, _now()
     await doc.save()
@@ -308,15 +448,26 @@ async def update_settings(auth: AuthContext, payload: SettingsUpdate) -> Setting
     return settings_out(doc)
 
 
-async def test_connection(auth: AuthContext) -> ConnectionTestOut:
+async def test_connection(auth: AuthContext, channel: str = "whatsapp") -> ConnectionTestOut:
     _require_messaging(auth)
     org_id = _require_settings_admin(auth)
-    cfg = await load_config(org_id)
+    doc = await _settings_doc(org_id)
+    airtel = channel == "sms" and doc is not None and doc.sms_provider == "airtel"
+    aisensy = channel == "whatsapp" and _wa_aisensy(doc)
+    meta = channel == "whatsapp" and _wa_meta(doc)
     try:
-        name = await TwilioClient(cfg).verify_credentials()
+        if meta:
+            client = MetaClient(_meta_config(doc))
+        elif airtel:
+            client = AirtelClient(_airtel_config(doc))
+        elif aisensy:
+            client = AiSensyClient(_aisensy_config(doc))
+        else:
+            client = TwilioClient(await load_config(org_id))
+        name = await client.verify_credentials()
     except TwilioError as e:
         return ConnectionTestOut(ok=False, detail=str(e))
-    return ConnectionTestOut(ok=True, detail=f"Connected to Twilio account: {name}")
+    return ConnectionTestOut(ok=True, detail=name if (airtel or aisensy or meta) else f"Connected to Twilio account: {name}")
 
 
 # ---------------------------------------------------------------- phone / csv
@@ -549,15 +700,48 @@ async def _assert_template_name_free(agent: WhatsAppAgent, name: str, *, except_
         raise ConflictError(f"A template named '{name}' already exists for this agent")
 
 
+async def _aisensy_template(agent: WhatsAppAgent) -> bool:
+    """True when templates of this agent are AiSensy campaigns (WhatsApp channel, org on AiSensy)."""
+    return agent.channel == "whatsapp" and _wa_aisensy(await _settings_doc(agent.org_id))
+
+
+def _require_campaign(name: str) -> str:
+    name = name.strip()
+    if not name:
+        raise UnprocessableEntityError("aisensy_campaign_name: enter the name of the Live API campaign in AiSensy")
+    return name
+
+
+async def _meta_template(agent: WhatsAppAgent) -> bool:
+    """True when templates of this agent live in the org's Meta WhatsApp Business Account."""
+    return agent.channel == "whatsapp" and _wa_meta(await _settings_doc(agent.org_id))
+
+
+def _meta_failure(e: TwilioError, action: str) -> UnprocessableEntityError:
+    return UnprocessableEntityError(f"Meta rejected the request to {action}: {e}", details={"meta_code": e.code})
+
+
+_META_APPROVAL = {
+    "approved": "approved", "pending": "pending", "in_appeal": "pending", "pending_deletion": "rejected",
+    "rejected": "rejected", "paused": "rejected", "disabled": "rejected", "limit_exceeded": "rejected",
+}  # fmt: skip
+
+
 async def create_template(agent_id: str, auth: AuthContext, payload: TemplateCreate) -> WhatsAppTemplate:
     agent = await get_agent(agent_id, auth, write=True)
     name = payload.name.strip()
     await _assert_template_name_free(agent, name)
+    aisensy = await _aisensy_template(agent)
+    campaign = _require_campaign(payload.aisensy_campaign_name) if aisensy else ""
     t = WhatsAppTemplate(
         org_id=agent.org_id, whatsapp_agent_id=str(agent.id), name=name, language=payload.language,
         category=payload.category, body=payload.body, variables=extract_variables(payload.body, allowed_placeholders(agent)),
-        # SMS has no approval step: a template is usable as soon as it is saved.
-        approval_status="approved" if agent.channel == "sms" else "draft",
+        dlt_template_id=payload.dlt_template_id.strip(),
+        aisensy_campaign_name=campaign,
+        aisensy_media_url=payload.aisensy_media_url.strip() if aisensy else "",
+        aisensy_media_filename=payload.aisensy_media_filename.strip() if aisensy else "",
+        # SMS and AiSensy have no approval step here (AiSensy approves the template itself).
+        approval_status="approved" if (agent.channel == "sms" or aisensy) else "draft",
     )  # fmt: skip
     await t.insert()
     return t
@@ -575,12 +759,25 @@ async def update_template(agent_id: str, template_id: str, auth: AuthContext, pa
     t = await _get_template(agent, template_id)
     if t.source == "twilio":
         raise ConflictError("This template lives in Twilio; edit it there")
-    if t.approval_status in ("pending", "approved") and agent.channel != "sms":
+    if t.source == "meta":
+        raise ConflictError("This template lives in Meta; edit it there")
+    if t.approval_status in ("pending", "approved") and agent.channel != "sms" and not t.aisensy_campaign_name:
         raise ConflictError("Approved or pending templates can't be edited (WhatsApp templates are immutable). Create a new one.")
     changes = payload.model_dump(exclude_unset=True)
     for key in ("name", "language", "category", "body"):
         if key in changes and changes[key] is None:
             changes.pop(key)
+    if t.aisensy_campaign_name:
+        if "aisensy_campaign_name" in changes:
+            changes["aisensy_campaign_name"] = _require_campaign(changes["aisensy_campaign_name"] or "")
+        for k in ("aisensy_media_url", "aisensy_media_filename"):
+            if k in changes:
+                changes[k] = (changes[k] or "").strip()
+    else:  # campaign fields only apply to AiSensy templates
+        for k in ("aisensy_campaign_name", "aisensy_media_url", "aisensy_media_filename"):
+            changes.pop(k, None)
+    if "dlt_template_id" in changes:
+        changes["dlt_template_id"] = (changes["dlt_template_id"] or "").strip()
     if "name" in changes:
         changes["name"] = changes["name"].strip()
         await _assert_template_name_free(agent, changes["name"], except_id=t.id)
@@ -590,9 +787,17 @@ async def update_template(agent_id: str, template_id: str, auth: AuthContext, pa
     if t.approval_status == "rejected":
         t.approval_status = "draft"
         t.rejection_reason = None
-    if agent.channel == "sms":  # nothing on Twilio to recreate
+    if agent.channel == "sms" or t.aisensy_campaign_name:  # nothing on Twilio to recreate
         t.updated_at = _now()
         await t.save()
+        return t
+    if await _meta_template(agent):  # a rejected template is re-created in the WABA on the next submit
+        old_name, old_id = _wa_template_name(t.name), t.meta_template_id
+        t.meta_template_id = None
+        t.updated_at = _now()
+        await t.save()
+        if old_id:
+            await _delete_meta_quietly(old_name, agent.org_id)
         return t
     # Content on Twilio is immutable: a new submit must create a fresh Content.
     old_sid, t.twilio_content_sid = t.twilio_content_sid, None
@@ -607,8 +812,19 @@ async def delete_template(agent_id: str, template_id: str, auth: AuthContext) ->
     t = await _get_template(agent, template_id)
     sid = t.twilio_content_sid
     await t.delete()
+    if t.meta_template_id:
+        if t.source == "bolotext":  # a template linked from Meta is only unlinked, never deleted there
+            await _delete_meta_quietly(_wa_template_name(t.name), agent.org_id)
+        return
     if t.source == "bolotext":  # a template linked from Twilio is only unlinked, never deleted there
         await _delete_remote_quietly(sid, agent.org_id)
+
+
+async def _delete_meta_quietly(name: str, org_id: str | None) -> None:
+    try:
+        await MetaClient(_meta_config(await _settings_doc(org_id))).delete_template(name)
+    except TwilioError as e:  # the local record is gone either way
+        logger.warning("could not delete Meta template %s: %s", name, e)
 
 
 async def _delete_remote_quietly(content_sid: str | None, org_id: str | None) -> None:
@@ -661,6 +877,13 @@ async def _drop_simulated_sid(t: WhatsAppTemplate, cfg: TwilioConfig) -> bool:
     back to draft so it can be submitted for real, and a linked sample is removed.
     Returns True if the template was removed.
     """
+    if not cfg.dry_run and (t.meta_template_id or "").startswith("DRY"):
+        if t.source == "meta":
+            await t.delete()
+            return True
+        t.meta_template_id, t.approval_status, t.rejection_reason, t.updated_at = None, "draft", None, _now()
+        await t.save()
+        return False
     if cfg.dry_run or not (t.twilio_content_sid or "").startswith("HXDRY"):
         return False
     if t.source == "twilio":
@@ -677,6 +900,10 @@ def _sendable(t: WhatsAppTemplate, agent: WhatsAppAgent | None = None) -> bool:
     """
     if agent is not None and agent.channel == "sms":
         return True  # plain text, rendered here; no WhatsApp approval involved
+    if t.aisensy_campaign_name:
+        return True  # approved inside AiSensy; AiSensy refuses the send if the campaign isn't Live
+    if t.meta_template_id:
+        return t.approval_status == "approved"
     if not t.twilio_content_sid:
         return False
     return t.approval_status == "approved" or (t.source == "twilio" and t.approval_status != "rejected")
@@ -687,6 +914,10 @@ async def submit_template(agent_id: str, template_id: str, auth: AuthContext) ->
     t = await _get_template(agent, template_id)
     if agent.channel == "sms":
         raise ConflictError("SMS templates need no approval; they can be used right away")
+    if t.aisensy_campaign_name:
+        raise ConflictError("This template is sent through an AiSensy campaign; its approval is managed in AiSensy")
+    if await _meta_template(agent):
+        return await _submit_meta_template(agent, t)
     cfg = await load_config(agent.org_id)
     if await _drop_simulated_sid(t, cfg):
         raise NotFoundError("Template not found")
@@ -715,24 +946,59 @@ async def submit_template(agent_id: str, template_id: str, auth: AuthContext) ->
     return t
 
 
+async def _submit_meta_template(agent: WhatsAppAgent, t: WhatsAppTemplate) -> WhatsAppTemplate:
+    if t.source == "meta":
+        raise ConflictError("This template lives in Meta; submit it for approval there, then refresh its status here")
+    if t.approval_status not in ("draft", "rejected"):
+        raise ConflictError(f"Template is already {t.approval_status}")
+    doc = await _settings_doc(agent.org_id)
+    if t.meta_template_id and not doc.dry_run and t.meta_template_id.startswith("DRY"):
+        t.meta_template_id = None  # created while simulating; it doesn't exist in Meta
+    try:
+        tid, status = await MetaClient(_meta_config(doc)).create_template(
+            name=_wa_template_name(t.name), language=t.language, category=t.category,
+            body=to_meta_body(t.body, t.variables), samples=[_sample_value(agent, v) for v in t.variables],
+        )  # fmt: skip
+    except TwilioError as e:
+        raise _meta_failure(e, "submit the template") from e
+    t.meta_template_id = tid
+    t.approval_status = _META_APPROVAL.get(status.lower(), "pending")  # type: ignore[assignment]
+    t.rejection_reason = None
+    t.updated_at = _now()
+    await t.save()
+    return t
+
+
 _APPROVAL_MAP = {"approved": "approved", "rejected": "rejected", "pending": "pending", "received": "pending", "paused": "rejected", "disabled": "rejected"}
 
 
 async def list_twilio_templates(agent_id: str, auth: AuthContext) -> list[TwilioTemplateOut]:
     """Templates that exist in the org's Twilio account, flagged with the local id if already linked."""
     agent = await get_agent(agent_id, auth)
-    if agent.channel == "sms":
-        return []  # Twilio Content templates are a WhatsApp concept
+    if agent.channel == "sms" or await _aisensy_template(agent):
+        return []  # platform-side templates are a WhatsApp-on-Twilio / Meta concept
+    meta = await _meta_template(agent)
     try:
-        remote = await TwilioClient(await load_config(agent.org_id)).list_templates()
+        if meta:
+            remote = await MetaClient(_meta_config(await _settings_doc(agent.org_id))).list_templates()
+        else:
+            remote = await TwilioClient(await load_config(agent.org_id)).list_templates()
     except TwilioError as e:
-        raise _twilio_failure(e, "list templates") from e
-    linked = {
-        t.twilio_content_sid: str(t.id)
-        for t in await WhatsAppTemplate.find(
-            WhatsAppTemplate.whatsapp_agent_id == str(agent.id), WhatsAppTemplate.source == "twilio"
-        ).to_list()
-    }
+        raise (_meta_failure if meta else _twilio_failure)(e, "list templates") from e
+    if meta:
+        linked = {
+            t.meta_template_id: str(t.id)
+            for t in await WhatsAppTemplate.find(
+                WhatsAppTemplate.whatsapp_agent_id == str(agent.id), WhatsAppTemplate.source == "meta"
+            ).to_list()
+        }
+    else:
+        linked = {
+            t.twilio_content_sid: str(t.id)
+            for t in await WhatsAppTemplate.find(
+                WhatsAppTemplate.whatsapp_agent_id == str(agent.id), WhatsAppTemplate.source == "twilio"
+            ).to_list()
+        }
     return [TwilioTemplateOut(**r, template_id=linked.get(r["sid"])) for r in remote]
 
 
@@ -740,17 +1006,26 @@ async def import_twilio_template(agent_id: str, auth: AuthContext, payload: Temp
     agent = await get_agent(agent_id, auth, write=True)
     if agent.channel == "sms":
         raise ConflictError("Twilio templates are for WhatsApp agents only")
+    if await _aisensy_template(agent):
+        raise ConflictError("This organization sends WhatsApp through AiSensy; Twilio templates can't be linked")
+    meta = await _meta_template(agent)
     try:
-        remote = await TwilioClient(await load_config(agent.org_id)).list_templates()
+        if meta:
+            remote = await MetaClient(_meta_config(await _settings_doc(agent.org_id))).list_templates()
+        else:
+            remote = await TwilioClient(await load_config(agent.org_id)).list_templates()
     except TwilioError as e:
-        raise _twilio_failure(e, "list templates") from e
+        raise (_meta_failure if meta else _twilio_failure)(e, "list templates") from e
     r = next((x for x in remote if x["sid"] == payload.content_sid.strip()), None)
     if r is None:
-        raise NotFoundError("No such template in the Twilio account")
+        raise NotFoundError(f"No such template in the {'Meta' if meta else 'Twilio'} account")
     if await WhatsAppTemplate.find_one(
-        WhatsAppTemplate.whatsapp_agent_id == str(agent.id), WhatsAppTemplate.twilio_content_sid == r["sid"]
+        WhatsAppTemplate.whatsapp_agent_id == str(agent.id),
+        WhatsAppTemplate.meta_template_id == r["sid"] if meta else WhatsAppTemplate.twilio_content_sid == r["sid"],
     ):
-        raise ConflictError("This Twilio template is already linked to this agent")
+        raise ConflictError(f"This {'Meta' if meta else 'Twilio'} template is already linked to this agent")
+    if meta and r.get("unsupported"):
+        raise UnprocessableEntityError(f"This Meta template can't be sent from here: it {r['unsupported']}")
     allowed = allowed_placeholders(agent)
     missing = [v for v in r["variables"] if v not in payload.mapping]
     if missing:
@@ -763,8 +1038,9 @@ async def import_twilio_template(agent_id: str, auth: AuthContext, payload: Temp
     t = WhatsAppTemplate(
         org_id=agent.org_id, whatsapp_agent_id=str(agent.id), name=r["name"], language=r["language"], category=category,
         body=r["body"], variables=[payload.mapping[v] for v in r["variables"]], var_names=list(r["variables"]),
-        twilio_content_sid=r["sid"], approval_status=_twilio_approval(r["approval_status"]), source="twilio",
-        rejection_reason=r["rejection_reason"],
+        approval_status=_META_APPROVAL.get(r["approval_status"], "draft") if meta else _twilio_approval(r["approval_status"]),
+        rejection_reason=r["rejection_reason"], source="meta" if meta else "twilio",
+        **({"meta_template_id": r["sid"]} if meta else {"twilio_content_sid": r["sid"]}),
     )  # fmt: skip
     await t.insert()
     return t
@@ -779,6 +1055,20 @@ async def sync_template_status(agent_id: str, template_id: str, auth: AuthContex
     t = await _get_template(agent, template_id)
     if agent.channel == "sms":
         raise ConflictError("SMS templates need no approval")
+    if t.aisensy_campaign_name:
+        raise ConflictError("This template is sent through an AiSensy campaign; its approval is managed in AiSensy")
+    if await _meta_template(agent):
+        if not t.meta_template_id:
+            raise ConflictError("Template hasn't been submitted for approval yet")
+        try:
+            status, reason = await MetaClient(_meta_config(await _settings_doc(agent.org_id))).approval_status(t.meta_template_id)
+        except TwilioError as e:
+            raise _meta_failure(e, "fetch the approval status") from e
+        t.approval_status = _META_APPROVAL.get(status.lower(), t.approval_status)  # type: ignore[assignment]
+        t.rejection_reason = (reason or status) if t.approval_status == "rejected" else None
+        t.updated_at = _now()
+        await t.save()
+        return t
     cfg = await load_config(agent.org_id)
     if await _drop_simulated_sid(t, cfg):
         raise NotFoundError("Template not found")
@@ -980,8 +1270,22 @@ async def start_send(
             raise UnprocessableEntityError(
                 "Only approved templates can be sent. If this template was created in dry-run mode, submit it for approval again."
             )
+    doc = await _settings_doc(agent.org_id)
+    airtel = agent.channel == "sms" and doc is not None and doc.sms_provider == "airtel"
+    aisensy = agent.channel == "whatsapp" and _wa_aisensy(doc)
+    meta = agent.channel == "whatsapp" and _wa_meta(doc)
+    if meta and not (template and template.meta_template_id):
+        raise UnprocessableEntityError("Meta sends WhatsApp business-initiated messages with an approved template: pick one")
+    if not meta and template and template.meta_template_id:
+        raise UnprocessableEntityError("This template belongs to Meta, but this organization isn't set to send WhatsApp through Meta")
+    if aisensy and not (template and template.aisensy_campaign_name):
+        raise UnprocessableEntityError("AiSensy sends through a campaign: pick a template that has an AiSensy campaign name")
+    if not aisensy and template and template.aisensy_campaign_name:
+        raise UnprocessableEntityError("This template is an AiSensy campaign, but this organization isn't set to send WhatsApp through AiSensy")
+    simulated = _sms_simulated(doc) if agent.channel == "sms" else _wa_simulated(doc)
     default_sender = cfg.sms_from if agent.channel == "sms" else cfg.whatsapp_from
-    if not cfg.simulated and not (agent.twilio_sender or default_sender):
+    # Airtel always sends from the org's DLT sender ID, which settings validation guarantees.
+    if not airtel and not aisensy and not meta and not cfg.simulated and not (agent.twilio_sender or default_sender):
         kind = "SMS" if agent.channel == "sms" else "WhatsApp"
         raise UnprocessableEntityError(f"No {kind} sender configured: set one on the agent or a default in Twilio settings")
 
@@ -1020,7 +1324,7 @@ async def start_send(
         _jobs.add(task)
         task.add_done_callback(_jobs.discard)
     logger.info("whatsapp send: agent=%s job=%s requested=%d queued=%d by=%s", agent.id, job_id, requested, len(ids), auth.user_id)
-    return SendResult(job_id=job_id, requested=requested, queued=len(ids), skipped=max(requested - len(ids), 0), dry_run=cfg.simulated)
+    return SendResult(job_id=job_id, requested=requested, queued=len(ids), skipped=max(requested - len(ids), 0), dry_run=simulated)
 
 
 # What the operator should do about the Twilio errors we see most.
@@ -1036,6 +1340,14 @@ _TWILIO_HINTS = {
     "21614": "The recipient number can't receive SMS (not a mobile number).",
     "30007": "The carrier filtered the message. For India, the sender and template must be registered on DLT.",
     "30003": "The handset is unreachable (off, out of coverage).",
+    "131026": "Meta could not deliver: the number isn't on WhatsApp, or the user hasn't accepted the latest terms.",
+    "131047": "More than 24 hours since the customer last wrote; send an approved template instead.",
+    "131048": "Meta rate-limited this sender as spam; slow down or improve message quality.",
+    "131049": "Meta did not deliver this marketing message to keep the ecosystem healthy; try later.",
+    "131030": "The recipient number isn't in the allowed list (test phone numbers only reach verified recipients).",
+    "132000": "The number of template parameters doesn't match the approved template.",
+    "132001": "Template not found for this name/language in the WhatsApp Business Account, or it isn't approved yet.",
+    "190": "The Meta access token is invalid or expired; save a new one in settings.",
     "30008": "Delivery failed for an unknown reason; check the Twilio error log.",
 }  # fmt: skip
 
@@ -1051,17 +1363,40 @@ def _render(body: str, c: WhatsAppContact) -> str:
 
 
 async def _send_one(
-    client: TwilioClient, agent: WhatsAppAgent, template: WhatsAppTemplate | None, c: WhatsAppContact
+    client: TwilioClient | AirtelClient | AiSensyClient | MetaClient, agent: WhatsAppAgent, template: WhatsAppTemplate | None, c: WhatsAppContact
 ) -> None:
     sms = agent.channel == "sms"
-    sender = agent.twilio_sender or (client.config.sms_from if sms else client.config.whatsapp_from)
+    if isinstance(client, (AiSensyClient, MetaClient)):
+        sender = ""
+    elif isinstance(client, AirtelClient):
+        sender = client.config.sender_id
+    else:
+        sender = agent.twilio_sender or (client.config.sms_from if sms else client.config.whatsapp_from)
     try:
-        if sms:
+        if isinstance(client, MetaClient):
+            if template is None or not template.meta_template_id:
+                raise MetaError("Pick an approved template")
+            sid = await client.send_message(
+                to=f"+{c.phone_number}",
+                template_name=template.name if template.source == "meta" else _wa_template_name(template.name),
+                language=template.language, params=[_template_value(c, v) for v in template.variables],
+                param_names=template.var_names if template.source == "meta" else None,
+            )  # fmt: skip
+        elif isinstance(client, AiSensyClient):
+            if template is None or not template.aisensy_campaign_name:
+                raise AiSensyError("Pick a template that has an AiSensy campaign name")
+            sid = await client.send_message(
+                to=f"+{c.phone_number}", campaign_name=template.aisensy_campaign_name, user_name=c.customer_name,
+                params=[_template_value(c, v) for v in template.variables],
+                media_url=template.aisensy_media_url, media_filename=template.aisensy_media_filename, source="Bolotext",
+            )  # fmt: skip
+        elif sms:
             text = _render(template.body, c) if template else c.message
             if not text.strip():
                 raise TwilioError("This contact has no message text; pick a template or add a message")
             sid = await client.send_message(
-                to=f"+{c.phone_number}", sender=sender, body=text, channel="sms"
+                to=f"+{c.phone_number}", sender=sender, body=text, channel="sms",
+                dlt_template_id=template.dlt_template_id if template else "",
             )
         elif template:
             # A template without placeholders must not carry ContentVariables (Twilio rejects "{}").
@@ -1100,7 +1435,7 @@ async def _run_send_job(
     try:
         agent = await WhatsAppAgent.get(PydanticObjectId(agent_id))
         template = await WhatsAppTemplate.get(PydanticObjectId(template_id)) if template_id else None
-        client = TwilioClient(await load_config(agent.org_id))
+        client = await make_client(agent.org_id, agent.channel)
         sem = asyncio.Semaphore(max(settings.whatsapp_send_concurrency, 1))
         delay = settings.whatsapp_send_delay_ms / 1000
 
@@ -1194,7 +1529,7 @@ async def refresh_message_status(agent_id: str, auth: AuthContext, payload: Refr
     else:
         query["twilio_status"] = {"$nin": list(_FINAL)}
     contacts = await WhatsAppContact.find(query).sort("-twilio_status_at").limit(_REFRESH_LIMIT).to_list()
-    client = TwilioClient(await load_config(agent.org_id))
+    client = await make_client(agent.org_id, agent.channel)
     sem = asyncio.Semaphore(max(get_settings().whatsapp_send_concurrency, 1))
     result = {"checked": 0, "updated": 0, "errors": 0, "simulated": 0}
 
@@ -1258,3 +1593,49 @@ async def list_message_events(agent_id: str, contact_id: str, auth: AuthContext)
         )
         for e in rows
     ]  # fmt: skip
+
+
+# ---------------------------------------------------------------- Meta webhook
+async def meta_webhook_verify(org_id: str, mode: str | None, token: str | None, challenge: str | None) -> str:
+    """Meta's one-time GET handshake: echo `hub.challenge` iff the verify token matches the org's saved one."""
+    doc = await _settings_doc(org_id)
+    expected = doc.meta_webhook_verify_token if doc else ""
+    if mode != "subscribe" or not expected or not hmac.compare_digest(token or "", expected) or challenge is None:
+        raise ForbiddenError("Webhook verification failed")
+    return challenge
+
+
+async def apply_meta_webhook(org_id: str, raw_body: bytes, signature: str | None) -> int:
+    """Stores the delivery statuses Meta pushes (sent/delivered/read/failed), keyed by message id
+    (`wamid…`). Returns how many were applied. When the org saved an app secret, the
+    `X-Hub-Signature-256` HMAC is required."""
+    doc = await _settings_doc(org_id)
+    if doc is None or doc.whatsapp_provider != "meta":
+        raise NotFoundError("Not found")
+    if doc.meta_app_secret:
+        expected = "sha256=" + hmac.new(doc.meta_app_secret.encode(), raw_body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature or "", expected):
+            raise ForbiddenError("Invalid signature")
+    try:
+        body = json.loads(raw_body or b"{}")
+    except ValueError:
+        raise BadRequestError("Invalid JSON") from None
+    applied = 0
+    for entry in (body.get("entry") or []) if isinstance(body, dict) else []:
+        for change in entry.get("changes") or []:
+            for st in (change.get("value") or {}).get("statuses") or []:
+                mid = st.get("id")
+                c = await WhatsAppContact.find_one(WhatsAppContact.twilio_message_sid == mid) if mid else None
+                if c is None or c.org_id != org_id:
+                    continue
+                err = (st.get("errors") or [{}])[0]
+                params = {
+                    "MessageSid": str(mid), "MessageStatus": str(st.get("status") or ""),
+                    "ErrorCode": str(err.get("code") or ""),
+                    "ErrorMessage": str((err.get("error_data") or {}).get("details") or err.get("message") or err.get("title") or ""),
+                    "Timestamp": str(st.get("timestamp") or ""), "To": str(st.get("recipient_id") or ""),
+                }  # fmt: skip
+                params = {k: v for k, v in params.items() if v}
+                if await apply_status_callback(c, params, "webhook"):
+                    applied += 1
+    return applied
